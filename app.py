@@ -6,6 +6,12 @@ import joblib
 import json
 import shap
 import matplotlib.pyplot as plt
+from pathlib import Path
+
+BASE_DIR = Path(__file__).resolve().parent
+
+def artifact_path(filename):
+    return BASE_DIR / filename
 from sklearn.metrics import (
     accuracy_score,
     balanced_accuracy_score,
@@ -221,11 +227,11 @@ STRESS_ICONS = {"Rendah": "🟢", "Sedang": "🟡", "Tinggi": "🔴"}
 # -----------------------------
 @st.cache_resource
 def load_model():
-    model = joblib.load("svm_model_final.joblib")
-    feature_names = joblib.load("feature_names.joblib")
-    class_names = joblib.load("class_names.joblib")
+    model = joblib.load(artifact_path("svm_model_final.joblib"))
+    feature_names = joblib.load(artifact_path("feature_names.joblib"))
+    class_names = joblib.load(artifact_path("class_names.joblib"))
 
-    background = pd.read_csv("shap_background.csv")
+    background = pd.read_csv(artifact_path("shap_background.csv"))
     background = background[EXPECTED_FEATURES]
 
     return model, feature_names, class_names, background
@@ -277,7 +283,7 @@ def create_shap_explainer():
 # Memuat dataset seluruh responden
 # -----------------------------
 try:
-    df = pd.read_csv("dataset_responden_app.csv")
+    df = pd.read_csv(artifact_path("dataset_responden_app.csv"))
 
     required_columns = [
         "PASS",
@@ -295,6 +301,15 @@ try:
         st.error(
             f"Kolom wajib tidak ditemukan: {missing_columns}"
         )
+        st.stop()
+
+    if len(df) != 222:
+        st.error(f"Dataset aplikasi seharusnya berisi 222 responden; ditemukan {len(df)}.")
+        st.stop()
+    forbidden_columns = {"Nama", "Nama Lengkap", "NIM", "No. HP", "Email"}
+    present_identifiers = forbidden_columns.intersection(set(df.columns))
+    if present_identifiers:
+        st.error("Dataset aplikasi mengandung kolom identitas langsung. Hapus kolom tersebut sebelum menjalankan aplikasi.")
         st.stop()
 
     # Pastikan skor fitur dapat dibaca sebagai angka.
@@ -334,7 +349,7 @@ with st.sidebar:
     st.write("**Kernel:** RBF")
     st.write("**Fitur:** PASS + PSQI")
     try:
-        with open("metrik_model.json", "r", encoding="utf-8") as f:
+        with open(artifact_path("metrik_model.json"), "r", encoding="utf-8") as f:
             experiment_info = json.load(f)
         best_params = experiment_info.get("best_params", {})
         st.write(f"**C:** {best_params.get('svc__C', 'Tidak tersedia')}")
@@ -352,7 +367,7 @@ with st.sidebar:
     st.error("🔴 **Tinggi** — PSS-10 27–40")
 
     st.divider()
-    st.caption("PSS-10 digunakan untuk membentuk target. PASS dan PSQI digunakan sebagai fitur model. PSS-10 tidak digunakan sebagai fitur untuk mencegah target leakage. SHAP menjelaskan keputusan model dan bukan hubungan sebab-akibat.")
+    st.caption("PSS-10 digunakan untuk membentuk label target. Fitur prediktor model hanya PASS dan PSQI. PSS-10 tidak dimasukkan sebagai fitur untuk menghindari target leakage. SHAP menjelaskan keluaran decision_function SVM, bukan probabilitas maupun hubungan sebab-akibat.")
 
 # -----------------------------
 # Header — presentation only
@@ -794,21 +809,11 @@ with tab2:
     st.write("Distribusi prediksi model dapat berbeda dari distribusi kategori aktual.")
     st.dataframe(pred_table, use_container_width=True, hide_index=True)
 
-    st.subheader("Data Responden")
-    display_columns = [
-        c for c in [
-            "ID", "Jenis_Kelamin", "Usia", "Fakultas", "Angkatan",
-            "PASS", "PSQI", "PSS-10", "Tingkat_Stres", "Prediksi_Batch"
-        ] if c in df.columns
-    ]
-    st.dataframe(df[display_columns], use_container_width=True, hide_index=True, height=420)
-
-    st.download_button(
-        "⬇️ Unduh hasil prediksi responden (CSV)",
-        data=df.to_csv(index=False).encode("utf-8"),
-        file_name="dataset_responden_app.csv",
-        mime="text/csv",
-        use_container_width=True,
+    st.subheader("Perlindungan Data Responden")
+    st.info(
+        "Untuk menjaga kerahasiaan responden, aplikasi hanya menampilkan "
+        "ringkasan agregat. Data individual tidak ditampilkan dan tidak "
+        "disediakan untuk diunduh melalui aplikasi."
     )
 
     if actual_total != 222:
@@ -900,7 +905,7 @@ with tab4:
     st.info("Model SVM final menggunakan probability=False. Karena itu, SHAP menjelaskan output **decision_function**, bukan probabilitas prediksi.")
 
     # Ringkasan global dihitung langsung dari nilai SHAP pada data uji.
-    shap_file = "shap_values_testing.csv"
+    shap_file = str(artifact_path("shap_values_testing.csv"))
     expected_shap_columns = {
         "SHAP_PASS_Rendah", "SHAP_PSQI_Rendah",
         "SHAP_PASS_Sedang", "SHAP_PSQI_Sedang",
