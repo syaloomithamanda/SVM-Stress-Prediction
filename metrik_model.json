@@ -13,6 +13,20 @@
     "Macro F1": 0.7603418803418803,
     "Weighted F1": 0.7535954415954417
   },
+  "baseline_metrics": {
+    "Accuracy": 0.8,
+    "Balanced Accuracy": 0.7272727272727272,
+    "Macro F1": 0.7126269956458636
+  },
+  "kalibrasi_probabilitas": {
+    "metode": "CalibratedClassifierCV(sigmoid, cv=5 stratified, ensemble=False) pada salinan model final",
+    "log_loss_uji": 0.6016062414880267,
+    "brier_multikelas_uji": 0.364397330119761,
+    "kesepakatan_dengan_predict_uji": 1.0,
+    "kesepakatan_dengan_predict_seluruh_data": 1.0,
+    "rata2_prob_tertinggi_benar": 0.7154716135810171,
+    "rata2_prob_tertinggi_salah": 0.6806509223372547
+  },
   "classes": [
     "Rendah",
     "Sedang",
@@ -23,5 +37,12 @@
     "PSQI"
   ],
   "test_size": 45,
-  "random_state": 42
+  "train_size": 177,
+  "random_state": 42,
+  "versi_pustaka": {
+    "scikit-learn": "1.9.1",
+    "shap": "0.53.0",
+    "numpy": "2.4.6",
+    "pandas": "2.2.3"
+  }
 }

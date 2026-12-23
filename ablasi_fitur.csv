@@ -1,0 +1,4 @@
+Konfigurasi,Accuracy,Balanced accuracy,Macro F1,Recall Tinggi,Precision Tinggi,F1 Tinggi,CV macro F1 (data latih),Parameter terbaik
+Hanya PASS,0.7777777777777778,0.787878787878788,0.7768668046928916,0.6363636363636364,0.5833333333333334,0.6086956521739131,0.6469756326099301,"{'svc__C': 100, 'svc__class_weight': 'balanced', 'svc__gamma': 0.1}"
+Hanya PSQI,0.6222222222222222,0.6666666666666666,0.6360206360206361,0.5454545454545454,0.375,0.4444444444444444,0.6814190855012895,"{'svc__C': 100, 'svc__class_weight': 'balanced', 'svc__gamma': 'scale'}"
+PASS + PSQI (model final),0.7555555555555555,0.7878787878787877,0.7603418803418803,0.7272727272727273,0.5714285714285714,0.64,0.7354041804661,"{'svc__C': 10, 'svc__class_weight': 'balanced', 'svc__gamma': 'scale'}"
