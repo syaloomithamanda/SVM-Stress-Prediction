@@ -6,12 +6,6 @@ import joblib
 import json
 import shap
 import matplotlib.pyplot as plt
-from pathlib import Path
-
-BASE_DIR = Path(__file__).resolve().parent
-
-def artifact_path(filename):
-    return BASE_DIR / filename
 from sklearn.metrics import (
     accuracy_score,
     balanced_accuracy_score,
@@ -227,11 +221,11 @@ STRESS_ICONS = {"Rendah": "🟢", "Sedang": "🟡", "Tinggi": "🔴"}
 # -----------------------------
 @st.cache_resource
 def load_model():
-    model = joblib.load(artifact_path("svm_model_final.joblib"))
-    feature_names = joblib.load(artifact_path("feature_names.joblib"))
-    class_names = joblib.load(artifact_path("class_names.joblib"))
+    model = joblib.load("svm_model_final.joblib")
+    feature_names = joblib.load("feature_names.joblib")
+    class_names = joblib.load("class_names.joblib")
 
-    background = pd.read_csv(artifact_path("shap_background.csv"))
+    background = pd.read_csv("shap_background.csv")
     background = background[EXPECTED_FEATURES]
 
     return model, feature_names, class_names, background
@@ -279,16 +273,118 @@ def create_shap_explainer():
         background.loc[:, EXPECTED_FEATURES]
     )
 
+PSS_RANGES = {"Rendah": "0–13", "Sedang": "14–26", "Tinggi": "27–40"}
+
+
+@st.cache_resource
+def load_prob_model():
+    """Model pendamping (kalibrasi sigmoid) untuk menampilkan persentase tiap kelas.
+
+    Estimator dasarnya identik dengan model SVM final, sehingga kelas dengan
+    probabilitas tertinggi sama dengan kelas hasil model.predict(). Jika berkas
+    tidak ada, aplikasi tetap berjalan tanpa tampilan persentase.
+    """
+    try:
+        prob = joblib.load("svm_probabilitas.joblib")
+        if list(prob.classes_) != list(model.classes_):
+            return None
+        return prob
+    except Exception:
+        return None
+
+
+@st.cache_data(show_spinner=False)
+def region_grid():
+    """Wilayah keputusan SVM pada rentang teoretis PASS 18–90 dan PSQI 0–21."""
+    gx = np.linspace(18, 90, 288)
+    gy = np.linspace(0, 21, 210)
+    xx, yy = np.meshgrid(gx, gy)
+    grid = pd.DataFrame({"PASS": xx.ravel(), "PSQI": yy.ravel()})
+    kode = {c: i for i, c in enumerate(STRESS_CLASSES)}
+    z = pd.Series(model.predict(grid)).map(kode).to_numpy().reshape(xx.shape)
+    return xx, yy, z
+
+
+def show_probability(input_data, prediction):
+    """Tampilkan estimasi probabilitas (%) tiap kelas untuk satu input."""
+    prob_model = load_prob_model()
+    st.subheader("Estimasi Probabilitas Kelas")
+    if prob_model is None:
+        st.info("Berkas svm_probabilitas.joblib tidak tersedia, sehingga persentase probabilitas tidak ditampilkan.")
+        return
+    proba = prob_model.predict_proba(input_data)[0]
+    prob_pct = pd.Series(proba * 100, index=list(prob_model.classes_)).reindex(STRESS_CLASSES)
+    cols = st.columns(3)
+    for col, cat in zip(cols, STRESS_CLASSES):
+        with col:
+            st.metric(f"{STRESS_ICONS[cat]} {cat}", f"{prob_pct[cat]:.1f}%")
+    fig = px.bar(
+        x=STRESS_CLASSES, y=[float(prob_pct[c]) for c in STRESS_CLASSES],
+        color=STRESS_CLASSES, color_discrete_map=STRESS_COLORS,
+        labels={"x": "Kategori", "y": "Probabilitas (%)"},
+        text=[f"{prob_pct[c]:.1f}%" for c in STRESS_CLASSES],
+    )
+    fig.update_traces(textposition="outside", cliponaxis=False)
+    fig.update_layout(showlegend=False, height=300, yaxis_range=[0, 105],
+                      margin=dict(l=20, r=20, t=10, b=10), plot_bgcolor="rgba(0,0,0,0)")
+    st.plotly_chart(fig, width="stretch")
+    if str(prob_pct.idxmax()) != str(prediction):
+        st.warning("Kelas dengan probabilitas tertinggi berbeda dari kelas hasil model SVM. Kelas yang dilaporkan tetap hasil model SVM.")
+    note = ""
+    try:
+        with open("metrik_model.json", "r", encoding="utf-8") as f:
+            cal = json.load(f).get("kalibrasi_probabilitas", {})
+        if cal:
+            note = (
+                f" Pada 45 data uji, probabilitas tertinggi rata-rata {cal['rata2_prob_tertinggi_benar'] * 100:.0f}% "
+                f"untuk prediksi benar dan {cal['rata2_prob_tertinggi_salah'] * 100:.0f}% untuk prediksi salah, "
+                "sehingga persentase tidak dapat dipakai sebagai jaminan ketepatan."
+            )
+    except Exception:
+        pass
+    st.caption(
+        "Persentase adalah estimasi dari model pendamping hasil kalibrasi sigmoid (Platt) yang dilatih pada data latih; "
+        "bukan keluaran SHAP dan bukan jaminan peluang sebenarnya. Kategori yang dilaporkan tetap hasil model SVM "
+        "(kelas dengan probabilitas tertinggi selalu sama pada data penelitian)." + note
+    )
+
+
+def show_decision_regions(pass_value, psqi_value, prediction):
+    """Tampilkan wilayah kelas SVM beserta posisi input pengguna dan data penelitian."""
+    xx, yy, z = region_grid()
+    from matplotlib.colors import ListedColormap
+    fig, ax = plt.subplots(figsize=(7.5, 4.8))
+    ax.contourf(xx, yy, z, levels=[-0.5, 0.5, 1.5, 2.5],
+                colors=[STRESS_COLORS[c] for c in STRESS_CLASSES], alpha=0.30)
+    ax.contour(xx, yy, z, levels=[0.5, 1.5], colors="black", linewidths=0.8)
+    for cat in STRESS_CLASSES:
+        sub = df[df["Tingkat_Stres"] == cat]
+        ax.scatter(sub["PASS"], sub["PSQI"], s=12, c=STRESS_COLORS[cat],
+                   edgecolors="white", linewidths=0.3, alpha=0.85, label=f"Responden {cat}")
+    ax.scatter([pass_value], [psqi_value], s=260, marker="*", c="black",
+               edgecolors="white", linewidths=1.2, label="Input Anda", zorder=5)
+    ax.set_xlabel("Skor PASS")
+    ax.set_ylabel("Skor PSQI")
+    ax.set_title(f"Posisi input pada wilayah keputusan SVM: {prediction}")
+    ax.legend(fontsize=7, loc="upper left", frameon=True)
+    plt.tight_layout()
+    st.pyplot(fig, width="stretch")
+    plt.close(fig)
+    st.caption(
+        "Wilayah berwarna adalah kelas yang diputuskan model pada kombinasi skor PASS–PSQI; titik adalah responden penelitian "
+        "(tanpa identitas). Di luar sebaran data penelitian, batas hanya ekstrapolasi model."
+    )
+
+
 # -----------------------------
 # Memuat dataset seluruh responden
 # -----------------------------
 try:
-    df = pd.read_csv(artifact_path("dataset_responden_app.csv"))
+    df = pd.read_csv("skor_responden_app.csv")
 
     required_columns = [
         "PASS",
         "PSQI",
-        "Fakultas",
         "Tingkat_Stres",
     ]
 
@@ -301,15 +397,6 @@ try:
         st.error(
             f"Kolom wajib tidak ditemukan: {missing_columns}"
         )
-        st.stop()
-
-    if len(df) != 222:
-        st.error(f"Dataset aplikasi seharusnya berisi 222 responden; ditemukan {len(df)}.")
-        st.stop()
-    forbidden_columns = {"Nama", "Nama Lengkap", "NIM", "No. HP", "Email"}
-    present_identifiers = forbidden_columns.intersection(set(df.columns))
-    if present_identifiers:
-        st.error("Dataset aplikasi mengandung kolom identitas langsung. Hapus kolom tersebut sebelum menjalankan aplikasi.")
         st.stop()
 
     # Pastikan skor fitur dapat dibaca sebagai angka.
@@ -326,7 +413,7 @@ try:
 
 except FileNotFoundError:
     st.error(
-        "File dataset_responden_app.csv tidak ditemukan. "
+        "File skor_responden_app.csv tidak ditemukan. "
         "Unggah file tersebut ke root repository GitHub."
     )
     st.stop()
@@ -335,6 +422,14 @@ except Exception as e:
     st.error("Terjadi kesalahan saat memuat dataset.")
     st.exception(e)
     st.stop()
+
+# Agregat jumlah per fakultas dan kategori (bukan data per responden)
+try:
+    fakultas_df = pd.read_csv("agregat_fakultas.csv")
+    if not {"Fakultas", *STRESS_CLASSES}.issubset(fakultas_df.columns):
+        fakultas_df = None
+except FileNotFoundError:
+    fakultas_df = None
 
 # -----------------------------
 # Sidebar
@@ -349,7 +444,7 @@ with st.sidebar:
     st.write("**Kernel:** RBF")
     st.write("**Fitur:** PASS + PSQI")
     try:
-        with open(artifact_path("metrik_model.json"), "r", encoding="utf-8") as f:
+        with open("metrik_model.json", "r", encoding="utf-8") as f:
             experiment_info = json.load(f)
         best_params = experiment_info.get("best_params", {})
         st.write(f"**C:** {best_params.get('svc__C', 'Tidak tersedia')}")
@@ -367,7 +462,8 @@ with st.sidebar:
     st.error("🔴 **Tinggi** — PSS-10 27–40")
 
     st.divider()
-    st.caption("PSS-10 digunakan untuk membentuk label target. Fitur prediktor model hanya PASS dan PSQI. PSS-10 tidak dimasukkan sebagai fitur untuk menghindari target leakage. SHAP menjelaskan keluaran decision_function SVM, bukan probabilitas maupun hubungan sebab-akibat.")
+    st.caption("Skor yang Anda masukkan tidak disimpan oleh aplikasi. Data yang dipublikasikan tidak memuat nama, NIM, usia, angkatan, jenis kelamin, ataupun ID responden.")
+    st.caption("PSS-10 digunakan untuk membentuk target. PASS dan PSQI digunakan sebagai fitur model. PSS-10 tidak digunakan sebagai fitur untuk mencegah target leakage. SHAP menjelaskan keputusan model dan bukan hubungan sebab-akibat.")
 
 # -----------------------------
 # Header — presentation only
@@ -377,7 +473,7 @@ st.markdown(
     <section class="hero-panel">
       <div class="hero-eyebrow">Dashboard penelitian · Universitas Sam Ratulangi</div>
       <div class="hero-title">Prediksi Tingkat Stres Mahasiswa</div>
-      <p class="hero-subtitle">Mahasiswa semester akhir · Klasifikasi Support Vector Machine (SVM) dengan pendekatan Explainable AI (SHAP).</p>
+      <p class="hero-subtitle">Mahasiswa semester akhir · Support Vector Machine (SVM) dengan pendekatan Explainable AI (SHAP).</p>
       <div class="hero-tags">
         <span class="hero-tag">SVM · Kernel RBF</span>
         <span class="hero-tag">Fitur: PASS + PSQI</span>
@@ -425,20 +521,53 @@ with tab1:
     st.header("Prediksi Tingkat Stres Individu")
     st.write("Masukkan skor **PASS** dan **PSQI** untuk melihat kategori yang diprediksi oleh model SVM terbaru.")
 
+    with st.expander("ℹ️ Cara kerja sistem", expanded=False):
+        st.markdown(
+            """
+1. **Input:** skor total **PASS** (rentang 18–90) dan skor global **PSQI** (rentang 0–21) yang sudah dihitung dari kuesioner.
+2. **Validasi:** skor harus bilangan bulat dalam rentang teoretis instrumen. Skor valid di luar rentang data penelitian tetap diproses dengan peringatan.
+3. **Model:** *StandardScaler* menstandardisasi kedua skor, lalu *Support Vector Machine* (kernel RBF) menentukan kategori **Rendah**, **Sedang**, atau **Tinggi**.
+4. **Probabilitas:** persentase tiap kategori berasal dari model pendamping hasil kalibrasi sigmoid (bukan dari SHAP).
+5. **Penjelasan SHAP:** menunjukkan seberapa besar PASS dan PSQI mendorong skor keputusan kategori yang diprediksi.
+6. **Batasan:** ini prototipe penelitian dan bukan alat diagnosis klinis. Skor PSS-10 hanya dipakai untuk membentuk label saat pelatihan dan tidak diminta di sini.
+            """
+        )
+
+    with st.expander("📋 Metode PASS dan PSQI (apa yang dimasukkan pada kolom skor)", expanded=False):
+        st.markdown(
+            """
+**PASS — The Perceptions of Academic Stress Scale** (Bedewy & Gabriel, 2015)
+- Kuesioner laporan diri **18 butir** dengan skala Likert 1–5 tentang tekanan untuk berprestasi, beban akademik, persepsi diri akademik, dan keterbatasan waktu.
+- Arah skor diseragamkan sehingga **skor lebih tinggi = persepsi stres akademik lebih tinggi**.
+- **Skor total PASS = jumlah 18 butir** (rentang teoretis 18–90).
+
+**PSQI — Pittsburgh Sleep Quality Index** (Buysse et al., 1989)
+- Kuesioner laporan diri **19 pertanyaan** tentang tidur selama satu bulan terakhir, yang membentuk **7 komponen**: kualitas tidur subjektif, latensi tidur, durasi tidur, efisiensi tidur kebiasaan, gangguan tidur, penggunaan obat tidur, dan disfungsi pada siang hari.
+- Setiap komponen bernilai 0–3; **skor global PSQI = jumlah 7 komponen** (rentang 0–21). **Skor lebih tinggi = kualitas tidur lebih buruk**.
+- Skor global di atas 5 lazim dibaca sebagai kualitas tidur buruk. Pembacaan ini hanya deskriptif; model memakai angka skor apa adanya.
+
+**PSS-10 — Perceived Stress Scale** (Cohen et al., 1983) sebagai label
+- 10 butir, skor 0–4, total 0–40: **Rendah 0–13, Sedang 14–26, Tinggi 27–40**.
+- PSS-10 tidak dimasukkan sebagai input model dan tidak diminta di halaman ini.
+
+Ketiganya adalah **instrumen pengukuran** (kuesioner laporan diri), bukan alat diagnosis klinis.
+            """
+        )
+
     c1, c2 = st.columns(2)
     with c1:
         pass_text = st.text_input(
             "📘 Nilai PASS",
             value="",
             placeholder="Masukkan skor bulat 18–90",
-            help="PASS Total dihitung dari 18 item berskala 1–5; rentang teoretis total 18–90."
+            help="Skor total PASS = jumlah 18 butir berskala 1–5 (rentang 18–90); skor lebih tinggi = persepsi stres akademik lebih tinggi."
         )
     with c2:
         psqi_text = st.text_input(
             "🌙 Nilai PSQI",
             value="",
             placeholder="Masukkan skor bulat 0–21",
-            help="Masukkan skor global PSQI (jumlah 7 komponen), dengan rentang teoretis 0–21."
+            help="Skor global PSQI = jumlah 7 komponen (rentang 0–21); skor lebih tinggi = kualitas tidur lebih buruk."
         )
 
     # Skor instrumen harus berupa angka bulat yang sah. Nilai di luar rentang
@@ -550,7 +679,7 @@ with tab1:
     if st.button(
         "🔍 Prediksi Tingkat Stres",
         type="primary",
-        use_container_width=True,
+        width="stretch",
         disabled=(
             input_invalid or pass_value is None or psqi_value is None
         ),
@@ -578,11 +707,20 @@ with tab1:
         
             st.write(f"**PASS:** {pass_value:g}")
             st.write(f"**PSQI:** {psqi_value:g}")
+            st.markdown(
+                f"Berdasarkan skor PASS **{pass_value:g}** dan PSQI **{psqi_value:g}**, model memprediksi kategori "
+                f"stres **{prediction}** (rentang skor PSS-10 {PSS_RANGES[prediction]})."
+            )
         
             st.info(
                 "Hasil ini merupakan prediksi model SVM, "
                 "bukan hasil pengukuran PSS-10 secara langsung."
             )
+
+            show_probability(input_data, prediction)
+
+            st.subheader("Posisi pada Wilayah Keputusan SVM")
+            show_decision_regions(pass_value, psqi_value, prediction)
 
             st.subheader("Penjelasan SHAP")
             st.caption(
@@ -675,12 +813,12 @@ with tab1:
                 ax.set_xlabel("Kontribusi SHAP terhadap output keputusan")
                 ax.set_title(f"Penjelasan untuk kelas {prediction}")
                 plt.tight_layout()
-                st.pyplot(fig, use_container_width=True)
+                st.pyplot(fig, width="stretch")
                 plt.close(fig)
 
                 st.dataframe(
                     shap_df,
-                    use_container_width=True,
+                    width="stretch",
                     hide_index=True
                 )
                 st.caption(
@@ -779,7 +917,7 @@ with tab2:
         margin=dict(l=25, r=25, t=25, b=25),
         plot_bgcolor="rgba(0,0,0,0)",
     )
-    st.plotly_chart(fig, use_container_width=True)
+    st.plotly_chart(fig, width="stretch")
     st.caption(
         "Angka pada grafik dihitung langsung dari kolom Tingkat_Stres. "
         "Persentase = jumlah kategori / total responden × 100%."
@@ -791,7 +929,7 @@ with tab2:
         "Persentase": [f"{actual_pct[x]:.2f}%" for x in STRESS_CLASSES],
     })
     st.subheader("Distribusi Aktual")
-    st.dataframe(actual_table, use_container_width=True, hide_index=True)
+    st.dataframe(actual_table, width="stretch", hide_index=True)
 
     pred_counts = (
         df["Prediksi_Batch"].astype(str).str.strip()
@@ -807,19 +945,34 @@ with tab2:
     })
     st.subheader("Distribusi Hasil Prediksi Model")
     st.write("Distribusi prediksi model dapat berbeda dari distribusi kategori aktual.")
-    st.dataframe(pred_table, use_container_width=True, hide_index=True)
+    st.dataframe(pred_table, width="stretch", hide_index=True)
 
-    st.subheader("Perlindungan Data Responden")
-    st.info(
-        "Untuk menjaga kerahasiaan responden, aplikasi hanya menampilkan "
-        "ringkasan agregat. Data individual tidak ditampilkan dan tidak "
-        "disediakan untuk diunduh melalui aplikasi."
+    st.subheader("Ringkasan Skor menurut Kategori")
+    rows = []
+    for cat in STRESS_CLASSES:
+        sub = df[df["Tingkat_Stres"].astype(str).str.strip() == cat]
+        rows.append({
+            "Kategori": f"{STRESS_ICONS[cat]} {cat}",
+            "n": len(sub),
+            "PASS (rata-rata ± SD)": f"{sub['PASS'].mean():.2f} ± {sub['PASS'].std():.2f}",
+            "PSQI (rata-rata ± SD)": f"{sub['PSQI'].mean():.2f} ± {sub['PSQI'].std():.2f}",
+        })
+    rows.append({
+        "Kategori": "Seluruh data",
+        "n": len(df),
+        "PASS (rata-rata ± SD)": f"{df['PASS'].mean():.2f} ± {df['PASS'].std():.2f}",
+        "PSQI (rata-rata ± SD)": f"{df['PSQI'].mean():.2f} ± {df['PSQI'].std():.2f}",
+    })
+    st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
+    st.caption(
+        "SD = simpangan baku sampel (pembagi n − 1). Data per responden tidak ditampilkan dan tidak dapat diunduh "
+        "dari aplikasi untuk melindungi privasi responden."
     )
 
     if actual_total != 222:
         st.warning(
             f"File saat ini berisi {actual_total} responden, bukan 222. "
-            "Pastikan dataset_responden_app.csv berasal dari notebook final."
+            "Pastikan skor_responden_app.csv berasal dari notebook final."
         )
 
 # -----------------------------
@@ -829,18 +982,20 @@ with tab3:
     st.header("Analisis Berdasarkan Fakultas")
     st.write("Tabel berikut menggambarkan distribusi kategori stres aktual di dalam masing-masing fakultas pada data penelitian.")
 
-    if "Fakultas" not in df.columns:
-        st.warning("Kolom Fakultas tidak tersedia.")
+    if fakultas_df is None:
+        st.warning("File agregat_fakultas.csv tidak tersedia atau kolomnya tidak lengkap.")
     else:
-        faculty = pd.crosstab(df["Fakultas"], df["Tingkat_Stres"])
-        for cat in STRESS_CLASSES:
-            if cat not in faculty.columns:
-                faculty[cat] = 0
-        faculty = faculty[STRESS_CLASSES]
+        faculty = fakultas_df.set_index("Fakultas")[STRESS_CLASSES].astype(int)
+        if int(faculty.to_numpy().sum()) != len(df):
+            st.warning("Jumlah pada agregat fakultas tidak sama dengan jumlah responden pada data skor.")
+        st.caption(
+            "Hanya jumlah per fakultas dan kategori yang disajikan. Beberapa fakultas memiliki responden sedikit "
+            "(mis. 8 orang), sehingga persentase di dalam fakultas tidak stabil dan tidak mewakili fakultas tersebut."
+        )
 
         # Native table first
         st.subheader("Jumlah Responden")
-        st.dataframe(faculty, use_container_width=True)
+        st.dataframe(faculty, width="stretch")
 
         # Stacked colored chart dengan label jumlah dan persentase per fakultas.
         fig, ax = plt.subplots(figsize=(12, max(4.8, len(faculty) * 0.48)))
@@ -878,7 +1033,7 @@ with tab3:
         ax.grid(axis="x", alpha=0.18)
         ax.set_axisbelow(True)
         plt.tight_layout()
-        st.pyplot(fig, use_container_width=True)
+        st.pyplot(fig, width="stretch")
         plt.close(fig)
 
         pct = (faculty.div(faculty.sum(axis=1), axis=0) * 100).round(2)
@@ -887,7 +1042,7 @@ with tab3:
         pct_display.columns = [f"{col} (%)" for col in pct_display.columns]
         st.dataframe(
             pct_display.style.format("{:.2f}%"),
-            use_container_width=True,
+            width="stretch",
         )
         st.caption(
             "Label pada batang menampilkan jumlah responden dan persentase. "
@@ -902,10 +1057,10 @@ with tab3:
 with tab4:
     st.header("Explainable AI dengan SHAP")
     st.write("SHAP digunakan untuk menjelaskan kontribusi fitur **PASS** dan **PSQI** terhadap output keputusan model SVM.")
-    st.info("Model SVM final menggunakan probability=False. Karena itu, SHAP menjelaskan output **decision_function**, bukan probabilitas prediksi.")
+    st.info("Model SVM final tidak mengaktifkan estimasi probabilitas (probability=False). Karena itu, SHAP menjelaskan output **decision_function**, bukan probabilitas. Persentase pada tab Prediksi Individu berasal dari model pendamping terkalibrasi dan merupakan keluaran yang berbeda dari SHAP.")
 
     # Ringkasan global dihitung langsung dari nilai SHAP pada data uji.
-    shap_file = str(artifact_path("shap_values_testing.csv"))
+    shap_file = "shap_values_testing.csv"
     expected_shap_columns = {
         "SHAP_PASS_Rendah", "SHAP_PSQI_Rendah",
         "SHAP_PASS_Sedang", "SHAP_PSQI_Sedang",
@@ -978,7 +1133,7 @@ with tab4:
         st.subheader("Tabel Nilai SHAP")
         st.dataframe(
             shap_global.style.format({c: "{:.6f}" for c in ["Mean |SHAP|", "Mean SHAP", "SHAP Min", "SHAP Max"]}),
-            use_container_width=True,
+            width="stretch",
             hide_index=True,
         )
 
@@ -1011,7 +1166,7 @@ with tab4:
         ax.grid(axis="y", alpha=0.18)
         ax.set_axisbelow(True)
         plt.tight_layout()
-        st.pyplot(fig, use_container_width=True)
+        st.pyplot(fig, width="stretch")
         plt.close(fig)
 
         st.subheader("Interpretasi")
@@ -1027,9 +1182,40 @@ with tab4:
                 other_feature, other_value = "PASS", pass_mean
             st.write(
                 f"**Kelas {cat}:** {lead_feature} memiliki mean absolute SHAP "
-                f"{lead_value:.6f}, sedangkan {other_feature} {other_value:.6f}."
+                f"{lead_value:.6f}, sedangkan {other_feature} {other_value:.6f} "
+                f"(selisih {lead_value - other_value:.6f})."
             )
         st.caption("Nilai tersebut menunjukkan besarnya kontribusi fitur terhadap output keputusan model pada data yang dianalisis. Nilai SHAP tidak membuktikan hubungan sebab-akibat.")
+
+    if not shap_global.empty:
+        st.subheader("Ringkasan Global (rata-rata ketiga kelas)")
+        glob = shap_global.groupby("Fitur", as_index=False)["Mean |SHAP|"].mean().set_index("Fitur").loc[EXPECTED_FEATURES]
+        glob["Proporsi relatif"] = glob["Mean |SHAP|"] / glob["Mean |SHAP|"].sum() * 100
+        glob_view = glob.reset_index().rename(columns={"Mean |SHAP|": "Mean absolute SHAP"})
+        st.dataframe(
+            glob_view.style.format({"Mean absolute SHAP": "{:.6f}", "Proporsi relatif": "{:.2f}%"}),
+            width="stretch", hide_index=True,
+        )
+        st.caption(
+            f"Selisih PASS dan PSQI hanya {abs(glob.loc['PASS', 'Mean |SHAP|'] - glob.loc['PSQI', 'Mean |SHAP|']):.6f}. "
+            "Proporsi ini bukan persentase penyebab stres dan bukan probabilitas kelas."
+        )
+
+        st.subheader("Uji Sensitivitas terhadap Data Latar Belakang")
+        try:
+            sens = pd.read_csv("shap_sensitivity.csv")
+            st.dataframe(
+                sens.style.format({"PASS": "{:.4f}", "PSQI": "{:.4f}", "Selisih (PASS - PSQI)": "{:+.4f}"}),
+                width="stretch", hide_index=True,
+            )
+            st.caption(
+                "Urutan kontribusi global PASS dan PSQI berubah menurut pilihan data latar belakang. Karena model hanya memiliki "
+                "dua fitur, KernelExplainer menghitung nilai Shapley secara eksak sehingga jumlah sampel (nsamples) tidak "
+                "memengaruhi hasil; yang memengaruhi adalah data latar belakang. Salah satu fitur tidak dapat dinyatakan "
+                "selalu lebih penting."
+            )
+        except FileNotFoundError:
+            st.info("File shap_sensitivity.csv tidak tersedia.")
 
     st.info(
         "Penjelasan SHAP untuk satu input tersedia pada tab Prediksi Individu. "
@@ -1110,7 +1296,7 @@ with tab5:
             index=[f"Aktual {name}" for name in STRESS_CLASSES],
             columns=[f"Prediksi {name}" for name in STRESS_CLASSES],
         )
-        st.dataframe(cm_df, use_container_width=True)
+        st.dataframe(cm_df, width="stretch")
 
         # Heatmap menampilkan jumlah kasus dan persentase per baris
         # (persentase terhadap seluruh data aktual pada kelas tersebut).
@@ -1144,7 +1330,7 @@ with tab5:
                 )
         fig.colorbar(image, ax=ax, label="Jumlah data")
         fig.tight_layout()
-        st.pyplot(fig, use_container_width=True)
+        st.pyplot(fig, width="stretch")
         plt.close(fig)
         st.caption(
             "Setiap sel menampilkan jumlah data dan persentase dari baris kelas aktual "
@@ -1177,7 +1363,7 @@ with tab5:
                 "Recall": "{:.4f}",
                 "F1-score": "{:.4f}",
             }),
-            use_container_width=True,
+            width="stretch",
             hide_index=True,
         )
 
@@ -1244,7 +1430,40 @@ with tab5:
                 ("Class weight", "balanced"),
             ])
         config_df = pd.DataFrame(config_items, columns=["Komponen", "Nilai"])
-        st.dataframe(config_df, use_container_width=True, hide_index=True)
+        st.dataframe(config_df, width="stretch", hide_index=True)
+
+        try:
+            with open(metrics_path, "r", encoding="utf-8") as metrics_file:
+                base_metrics = json.load(metrics_file).get("baseline_metrics")
+        except (FileNotFoundError, json.JSONDecodeError, TypeError, ValueError):
+            base_metrics = None
+        if base_metrics:
+            st.subheader("Perbandingan Baseline dan Model Final (data uji)")
+            cmp_rows = [
+                {"Metrik": k, "Baseline": f"{base_metrics[k] * 100:.2f}%", "Model final": f"{calculated_metrics[k] * 100:.2f}%"}
+                for k in ["Accuracy", "Balanced Accuracy", "Macro F1"] if k in base_metrics
+            ]
+            st.dataframe(pd.DataFrame(cmp_rows), width="stretch", hide_index=True)
+            st.caption("Baseline: SVM kernel RBF dengan parameter bawaan tanpa class_weight, pada pembagian data yang sama.")
+
+        for ablation_file, ablation_title, ablation_note in [
+            ("ablasi_komponen.csv", "Studi Ablasi Komponen Model",
+             "Setiap baris menambah satu komponen pada baseline. Data uji hanya 45 responden (satu responden ≈ 2,2 poin persentase accuracy)."),
+            ("ablasi_fitur.csv", "Studi Ablasi Fitur",
+             "Setiap himpunan fitur dituning ulang dengan grid dan validasi silang yang sama. Baca skor uji bersama CV macro F1 pada data latih."),
+        ]:
+            try:
+                ablation_df = pd.read_csv(ablation_file)
+                numeric_cols = ablation_df.select_dtypes("number").columns
+                shown = ablation_df.drop(columns=[c for c in ["Parameter terbaik"] if c in ablation_df.columns])
+                st.subheader(ablation_title)
+                st.dataframe(
+                    shown.style.format({c: "{:.4f}" for c in numeric_cols if c in shown.columns}),
+                    width="stretch", hide_index=True,
+                )
+                st.caption(ablation_note)
+            except FileNotFoundError:
+                pass
 
         st.info(
             "Balanced accuracy merata-ratakan recall antarkelas, sedangkan accuracy "
